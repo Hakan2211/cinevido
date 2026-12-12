@@ -51,6 +51,8 @@ export function imageJobCost(
     height?: number
     quality?: string
     numImages?: number
+    /** Nano Banana 3 tier; unset → the endpoint's default */
+    resolution?: string
   },
 ): number | null {
   const model = find(IMAGE_MODELS, modelId)
@@ -65,7 +67,7 @@ export function imageJobCost(
       width: size.width,
       height: size.height,
       quality: input.quality,
-      resolution: '1K',
+      resolution: input.resolution ?? '1K',
     }),
   )
 }
@@ -76,7 +78,12 @@ export function imageJobCost(
  */
 export function editJobCost(
   modelId: string,
-  input: { quality?: string; numImages?: number; imageUrls?: Array<string> },
+  input: {
+    quality?: string
+    numImages?: number
+    imageUrls?: Array<string>
+    resolution?: string
+  },
 ): number | null {
   const model = find(EDIT_MODELS, modelId)
   return toUsd(
@@ -84,7 +91,7 @@ export function editJobCost(
       numImages: input.numImages,
       inputImages: input.imageUrls?.length,
       quality: input.quality,
-      resolution: '1K',
+      resolution: input.resolution ?? '1K',
     }),
   )
 }
@@ -118,11 +125,17 @@ export function imageUpscaleOutput(input: {
 
 export function imageUpscaleJobCost(
   modelId: string,
-  input: Omit<Parameters<typeof imageUpscaleOutput>[0], 'modelId'>,
+  input: Omit<Parameters<typeof imageUpscaleOutput>[0], 'modelId'> & {
+    /** Nano Banana 3 Upsample tier */
+    resolution?: string
+  },
 ): number | null {
   const model = find(UPSCALE_MODELS, modelId)
   return toUsd(
-    estimateCost(model?.pricing, imageUpscaleOutput({ ...input, modelId })),
+    estimateCost(model?.pricing, {
+      ...imageUpscaleOutput({ ...input, modelId }),
+      resolution: input.resolution,
+    }),
   )
 }
 

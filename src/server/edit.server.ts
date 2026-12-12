@@ -30,11 +30,13 @@ import {
 import {
   DEFAULT_MODELS,
   GPT_IMAGE_QUALITY_VALUES,
+  THINKING_LEVEL_VALUES,
   UPSCALE_MODELS,
   getEditModelById,
   getModelById,
 } from './services/types'
 import { uploadFromUrl } from './services/bunny.server'
+import { reportedCostUsd } from './services/fal.server'
 import { getUserStorageConfig } from './storage-config.server'
 
 // =============================================================================
@@ -54,6 +56,10 @@ const editSchema = z.object({
   outputFormat: z.enum(['jpeg', 'png', 'webp']).optional(),
   numImages: z.number().min(1).max(4).optional(),
   background: z.literal('transparent').optional(),
+  // Nano Banana 3: output aspect ratio, resolution tier, thinking level
+  aspectRatio: z.string().max(10).optional(),
+  resolution: z.enum(['1K', '2K', '4K', '8K']).optional(),
+  thinkingLevel: z.enum(THINKING_LEVEL_VALUES).optional(),
   // 'layer': an edit of one layer, finished by the layer viewer — the
   // app-wide job tracker leaves it alone
   purpose: z.literal('layer').optional(),
@@ -69,6 +75,8 @@ const upscaleSchema = z.object({
   // Source size, to price the output megapixels (unknown → 1024²)
   sourceWidth: z.number().int().positive().optional(),
   sourceHeight: z.number().int().positive().optional(),
+  // Nano Banana 3 Upsample tier
+  resolution: z.enum(['2K', '4K', '8K']).optional(),
 
   // Legacy fields (for old models compatibility)
   creativity: z.number().min(0).max(1).optional(),
@@ -140,6 +148,9 @@ export const editImageFn = createServerFn({ method: 'POST' })
         outputFormat: data.outputFormat,
         numImages: data.numImages,
         background: data.background,
+        aspectRatio: data.aspectRatio,
+        resolution: data.resolution,
+        thinkingLevel: data.thinkingLevel,
       },
       userApiKey,
     )
@@ -165,6 +176,9 @@ export const editImageFn = createServerFn({ method: 'POST' })
           editType: 'edit',
           sourceAssetIds: data.sourceAssetIds,
           background: data.background,
+          resolution: data.resolution,
+          thinkingLevel: data.thinkingLevel,
+          aspectRatio: data.aspectRatio,
           purpose: data.purpose,
           // Save fal.ai queue URLs for status polling - DO NOT construct these from modelId!
           statusUrl: job.statusUrl,
@@ -215,6 +229,7 @@ export const upscaleImageFn = createServerFn({ method: 'POST' })
         imageUrl: data.imageUrl,
         model: modelId,
         scale: data.scale,
+        resolution: data.resolution,
         outputFormat: data.outputFormat,
         // Legacy
         creativity: data.creativity,
@@ -251,6 +266,7 @@ export const upscaleImageFn = createServerFn({ method: 'POST' })
         input: JSON.stringify({
           imageUrl: data.imageUrl,
           scale: data.scale || 2,
+          resolution: data.resolution,
           editType: 'upscale',
           sourceAssetId: data.sourceAssetId,
           // Model-specific params
@@ -397,6 +413,7 @@ export const getEditJobStatusFn = createServerFn({ method: 'GET' })
         if (!(await claimJob(job.id))) return claimedElsewhere(job.id)
         try {
           // inputData already parsed above
+          const actualCost = reportedCostUsd(result)
           const filename = `${inputData.editType}-${Date.now()}.png`
 
           // Upload the edited image from FAL's temporary URL to Bunny CDN (user's storage or platform default)
@@ -447,6 +464,9 @@ export const getEditJobStatusFn = createServerFn({ method: 'GET' })
                 inputImages: inputData.imageUrls?.length,
                 transparent:
                   inputData.background === 'transparent' || undefined,
+                resolution: inputData.resolution,
+                // token-billed models (Nano Banana 3) report the real price
+                costUsd: actualCost ?? undefined,
               }),
             },
           })
@@ -458,7 +478,9 @@ export const getEditJobStatusFn = createServerFn({ method: 'GET' })
             data: {
               status: 'completed',
               progress: 100,
+              ...(actualCost !== null && { estimatedCostUsd: actualCost }),
               output: JSON.stringify({
+                actualCost: actualCost !== null || undefined,
                 url: permanentUrl,
                 assetId: asset.id,
                 width: imageWidth,

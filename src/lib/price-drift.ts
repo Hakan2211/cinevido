@@ -53,6 +53,8 @@ const UNITS: Record<PriceRule['kind'], Array<string>> = {
   perMinute: ['minutes', 'minute'],
   flat: ['generations', 'generation', 'requests', 'request'],
   range: [],
+  // fal quotes token models as "$1 per unit" (the bill is usage.cost): check by hand
+  tokens: [],
 }
 
 /** Every price a rule can charge, per its own unit */
@@ -82,6 +84,9 @@ export function ruleNumbers(rule: PriceRule): Array<number> {
     case 'range':
       nums.push(rule.min, rule.max)
       break
+    case 'tokens':
+      nums.push(rule.rates.input, rule.rates.textOutput, rule.rates.imageOutput)
+      break
     default:
       nums.push(rule.usd)
   }
@@ -103,7 +108,9 @@ export function compareRule(
   // fal's generic "units" (SAM 3D) still match when the
   // number is the same; a different number in a foreign unit can't be judged
   if (!UNITS[rule.kind].includes(fal.unit.toLowerCase())) {
-    return matches && rule.kind !== 'range' ? 'ok' : 'unit'
+    return matches && rule.kind !== 'range' && rule.kind !== 'tokens'
+      ? 'ok'
+      : 'unit'
   }
   return matches ? 'ok' : 'drift'
 }

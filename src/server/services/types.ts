@@ -28,15 +28,86 @@ export interface ModelConfig {
   pricing?: PriceRule
   supportsSeed?: boolean
   supportsNegativePrompt?: boolean
-  /** `background: 'transparent'` → RGBA PNG (Seedream 5.5) */
+  /** `background: 'transparent'` → RGBA PNG (Seedream 5.5, Nano Banana 3) */
   supportsTransparentBackground?: boolean
+  /**
+   * Output resolution tiers the schema declares (`resolution`, Nano Banana 3:
+   * 1K / 2K / 4K / 8K). The first is the endpoint's default. Unset: not sent.
+   */
+  resolutions?: Array<string>
+  /** `thinking_level` (minimal / medium / high) — Nano Banana 3 */
+  supportsThinkingLevel?: boolean
+  /** Output aspect ratios the schema declares (`aspect_ratio`); unset = the model's own sizing */
+  aspectRatios?: Array<string>
 }
 
 // Extended config for edit models with image capacity info
 export interface EditModelConfig extends ModelConfig {
   maxImages: number // Maximum number of reference images (1 = single image only)
-  /** Output aspect ratios the schema declares (`aspect_ratio`); unset = follows the input */
-  aspectRatios?: Array<string>
+}
+
+// =============================================================================
+// Nano Banana 3 (Google, on fal 2026-12) — token-billed
+// =============================================================================
+//
+// fal bills every Nano Banana 3 endpoint by tokens ("$1 per unit" in the
+// pricing API) and returns the real price as `usage.cost`. Rates are from
+// fal.ai/models/google/nano-banana-3 (checked 2026-12-12). The only published
+// image-token count is fal's own example: a 1K image = 1,120 output image
+// tokens + 200 text tokens = $0.0413. Other tiers are quoted as a range until
+// fal publishes counts (see tokenImageCost in src/lib/pricing.ts).
+
+export const NANO_BANANA_3_RATES = {
+  input: 1.764,
+  textOutput: 8.823,
+  imageOutput: 35.294,
+} as const
+
+/** Token pricing for a Nano Banana 3 endpoint whose default tier is `defaultResolution` */
+export function nanoBanana3Pricing(defaultResolution: string): PriceRule {
+  return {
+    kind: 'tokens',
+    rates: { ...NANO_BANANA_3_RATES },
+    imageTokens: { '1K': 1120 },
+    textTokens: 200,
+    defaultResolution,
+  }
+}
+
+export const NANO_BANANA_3_RESOLUTIONS = ['1K', '2K', '4K', '8K']
+
+/** Every aspect ratio Nano Banana 3 declares, `auto` aside */
+export const NANO_BANANA_3_ASPECTS = [
+  '21:9',
+  '16:9',
+  '3:2',
+  '4:3',
+  '5:4',
+  '1:1',
+  '4:5',
+  '3:4',
+  '2:3',
+  '9:16',
+  '4:1',
+  '1:4',
+  '8:1',
+  '1:8',
+]
+
+export const THINKING_LEVELS = [
+  { id: 'minimal', name: 'Fast', description: 'Least reasoning, quickest' },
+  { id: 'medium', name: 'Balanced', description: "fal's default" },
+  {
+    id: 'high',
+    name: 'Careful',
+    description: 'More reasoning for complex prompts — a few cents more',
+  },
+] as const
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number]['id']
+export const THINKING_LEVEL_VALUES = ['minimal', 'medium', 'high'] as const
+
+export function isNanoBanana3(modelId: string): boolean {
+  return modelId.startsWith('google/nano-banana-3')
 }
 
 // Extended config for upscale models with model-specific capabilities
@@ -152,6 +223,22 @@ export const IMAGE_MODELS: Array<ModelConfig> = [
     supportsNumImages: true,
     maxNumImages: 4,
     supportsSeed: true,
+  },
+  {
+    id: 'google/nano-banana-3',
+    name: 'Nano Banana 3',
+    provider: 'fal',
+    description:
+      'Google - Newest Nano Banana: up to 8K, transparent PNGs, wide banners',
+    tier: 'hero',
+    pricing: nanoBanana3Pricing('1K'),
+    supportsNumImages: true,
+    maxNumImages: 4,
+    supportsSeed: true,
+    supportsTransparentBackground: true,
+    resolutions: NANO_BANANA_3_RESOLUTIONS,
+    supportsThinkingLevel: true,
+    aspectRatios: NANO_BANANA_3_ASPECTS,
   },
   {
     id: 'openai/gpt-image-2.6/sunburst/text-to-image',
@@ -489,6 +576,22 @@ export const EDIT_MODELS: Array<EditModelConfig> = [
     supportsSeed: true,
   },
   {
+    id: 'google/nano-banana-3/edit',
+    name: 'Nano Banana 3',
+    provider: 'fal',
+    // fal states no maximum for edit; its sibling endpoints take 14
+    maxImages: 14,
+    description:
+      'Google - Newest Nano Banana: consistent edits up to 8K, transparent output',
+    tier: 'hero',
+    pricing: nanoBanana3Pricing('1K'),
+    supportsSeed: true,
+    supportsTransparentBackground: true,
+    resolutions: NANO_BANANA_3_RESOLUTIONS,
+    supportsThinkingLevel: true,
+    aspectRatios: NANO_BANANA_3_ASPECTS,
+  },
+  {
     id: 'openai/gpt-image-2.6/sunburst/edit',
     name: 'GPT Image 2.6 Sunburst',
     provider: 'fal',
@@ -509,12 +612,24 @@ export const EDIT_MODELS: Array<EditModelConfig> = [
 ]
 
 // Topaz model options for different enhancement types
-// Split an image into a base plus cut-out layers (Seedream 5.5 Layerize)
+// Split an image into a base plus cut-out layers (Seedream 5.5 Layerize,
+// Nano Banana 3 Layer Decomposition)
 export interface LayerizeModelConfig extends ModelConfig {
   /** fal bills each returned output (base + layers) at `pricing`, plus this once */
   inputFeeUsd: number
   /** the most outputs fal returns, base included */
   maxOutputs: number
+  /** layer counts offered in the lab, base not counted */
+  layerCounts: ReadonlyArray<number>
+  defaultLayers: number
+  /**
+   * true: returns exactly that many layers, each full-canvas with the gaps in
+   * the background filled (Nano Banana 3); false: up to that many cut-outs
+   * with bounding boxes (Seedream 5.5)
+   */
+  exactCount?: boolean
+  /** returns the words, colour and font of text layers */
+  supportsTextRecognition?: boolean
 }
 
 export const LAYERIZE_MODELS: Array<LayerizeModelConfig> = [
@@ -532,6 +647,26 @@ export const LAYERIZE_MODELS: Array<LayerizeModelConfig> = [
     },
     inputFeeUsd: 0.012,
     maxOutputs: 100,
+    layerCounts: [4, 8, 16, 30],
+    defaultLayers: 8,
+    supportsTextRecognition: true,
+  },
+  {
+    id: 'google/nano-banana-3/layer-decomposition',
+    name: 'Nano Banana 3 Layers',
+    provider: 'fal',
+    description:
+      'Google - Full-frame layers with the background filled in behind them',
+    // every layer is a billed output image; input tokens are billed too
+    // (a cent or less) — the real price replaces this when the run returns
+    pricing: nanoBanana3Pricing('2K'),
+    inputFeeUsd: 0,
+    // 3 to 6 layers, layer 0 (the filled-in background) included
+    maxOutputs: 6,
+    layerCounts: [2, 3, 4, 5],
+    defaultLayers: 3,
+    exactCount: true,
+    resolutions: NANO_BANANA_3_RESOLUTIONS,
   },
 ]
 
@@ -650,6 +785,19 @@ export const UPSCALE_MODELS: Array<UpscaleModelConfig> = [
     pricing: { kind: 'perMegapixel', usd: 0.01 },
     maxScale: 4,
     topazModels: TOPAZ_MODELS.map((m) => m.id),
+  },
+  {
+    id: 'google/nano-banana-3/upsample',
+    name: 'Nano Banana 3 Upsample',
+    provider: 'fal',
+    description:
+      'Google - Re-renders at 2K / 4K / 8K, keeps composition and aspect',
+    tier: 'hero',
+    pricing: nanoBanana3Pricing('2K'),
+    // sized by resolution tier, not by factor
+    maxScale: 1,
+    // 8K needs a source at the 2K tier or above
+    resolutions: ['2K', '4K', '8K'],
   },
 ]
 

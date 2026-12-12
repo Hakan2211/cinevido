@@ -79,41 +79,67 @@ export interface LayerView {
 /** `Asset.model` of an image baked from a layer set (no fal cost) */
 export const LAYER_COMPOSITE_MODEL = 'cinevido/layer-composite'
 
-/** Layer choices offered in the lab (fal's own default is 30 incl. base) */
-export const LAYER_COUNTS = [4, 8, 16, 30] as const
-export const DEFAULT_LAYER_COUNT = 8
+/** Layer choices offered in the lab for Seedream (fal's own default is 30 incl. base) */
+export const LAYER_COUNTS = LAYERIZE_MODELS[0].layerCounts
+export const DEFAULT_LAYER_COUNT = LAYERIZE_MODELS[0].defaultLayers
 
-const model = () => LAYERIZE_MODELS[0]
+/** A layer-splitting model by id; unknown or unset → Seedream 5.5 Layerize */
+export function layerizeModel(modelId?: string | null) {
+  return LAYERIZE_MODELS.find((m) => m.id === modelId) ?? LAYERIZE_MODELS[0]
+}
+
+/** Layers a model will be asked for, within what it offers (base not counted) */
+export function clampLayerCount(modelId: string | undefined, n: number) {
+  const m = layerizeModel(modelId)
+  const counts = m.layerCounts
+  return Math.min(
+    counts[counts.length - 1],
+    Math.max(m.exactCount ? counts[0] : 1, Math.round(n)),
+  )
+}
 
 /**
  * What a layerize run costs: every output (base + layers) at the rate the
- * base image's size sets, plus the input fee once. With `auto` sizing the base
- * follows the source, so the source size picks the rate; unknown → 2K rate.
+ * base image's size sets, plus the input fee once. Seedream with `auto`
+ * sizing: the source size picks the rate; unknown → 2K rate. Token-billed
+ * models (Nano Banana 3) price by `resolution` instead.
  */
 export function layerizeCost(input: {
   outputs: number
   width?: number
   height?: number
+  modelId?: string
+  resolution?: string
 }): CostEstimate | null {
-  const m = model()
+  const m = layerizeModel(input.modelId)
   const each = estimateCost(m.pricing, {
     width: input.width,
     height: input.height,
     numImages: Math.max(1, input.outputs),
+    resolution: input.resolution,
   })
   if (!each) return null
   return { min: each.min + m.inputFeeUsd, max: each.max + m.inputFeeUsd }
 }
 
-/** Before the run the layer count is unknown: the ceiling is every slot used */
+/**
+ * Before the run: Seedream's layer count is unknown, so the ceiling is every
+ * slot used; a model with an exact count (Nano Banana 3) bills exactly that
+ */
 export function layerizeCeiling(input: {
   maxLayers: number
   width?: number
   height?: number
+  modelId?: string
+  resolution?: string
 }): CostEstimate | null {
+  const m = layerizeModel(input.modelId)
   const top = layerizeCost({ ...input, outputs: input.maxLayers + 1 })
   // the fewest outputs is the base plus one layer
-  const low = layerizeCost({ ...input, outputs: 2 })
+  const low = layerizeCost({
+    ...input,
+    outputs: m.exactCount ? input.maxLayers + 1 : 2,
+  })
   return top && low ? { min: low.min, max: top.max } : null
 }
 

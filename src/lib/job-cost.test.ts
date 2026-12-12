@@ -12,9 +12,11 @@ import {
 } from './job-cost'
 import { estimateCost, formatRate } from './pricing'
 import {
+  IMAGE_MODELS,
   MOTION_CONTROL_MODELS,
   SFX_MODELS,
   TEXT_TO_3D_MODELS,
+  UPSCALE_MODELS,
   VIDEO_MODELS,
 } from '@/server/services/types'
 
@@ -147,5 +149,50 @@ describe('Seedream 5.5 pricing (per output, by pixels, + refs on edit)', () => {
         overPixels: { px: 1, under: 0.03 },
       }),
     ).toMatch(/^\$0\.03–0\.04\d?\/img$/)
+  })
+})
+
+describe('Nano Banana 3 (token-billed)', () => {
+  const t2i = IMAGE_MODELS.find((m) => m.id === 'google/nano-banana-3')!
+
+  it("prices 1K exactly from fal's worked example ($0.0413)", () => {
+    const est = estimateCost(t2i.pricing, { resolution: '1K' })
+    // 1,120 image tokens × $35.294/M + 200 text tokens × $8.823/M
+    expect(est?.min).toBeCloseTo(0.04129, 4)
+    expect(est?.max).toBeCloseTo(est!.min, 6)
+    expect(formatRate(t2i.pricing)).toBe('$0.041/img')
+  })
+
+  it('quotes unpublished tiers as a range up to a pixel-area ceiling', () => {
+    const k1 = estimateCost(t2i.pricing, { resolution: '1K' })!.min
+    const k4 = estimateCost(t2i.pricing, { resolution: '4K' })!
+    expect(k4.min).toBeCloseTo(k1, 6)
+    // 16× the 1K image tokens, same text allowance
+    expect(k4.max).toBeCloseTo(16 * 1120 * 35.294e-6 + 200 * 8.823e-6, 6)
+    expect(
+      estimateCost(t2i.pricing, { resolution: '8K' })!.max,
+    ).toBeGreaterThan(k4.max)
+  })
+
+  it('multiplies by the batch and stores the job at the requested tier', () => {
+    const one = imageJobCost(t2i.id, { resolution: '1K' })!
+    expect(
+      imageJobCost(t2i.id, { resolution: '1K', numImages: 3 }),
+    ).toBeCloseTo(3 * one, 3)
+    // a range is stored as its midpoint, so 2K is stored above 1K
+    expect(imageJobCost(t2i.id, { resolution: '2K' })!).toBeGreaterThan(one)
+    expect(
+      editJobCost('google/nano-banana-3/edit', { resolution: '1K' }),
+    ).toBeCloseTo(one, 4)
+  })
+
+  it('upsample defaults to its 2K tier', () => {
+    const up = UPSCALE_MODELS.find(
+      (m) => m.id === 'google/nano-banana-3/upsample',
+    )!
+    const atDefault = estimateCost(up.pricing, {})!
+    const at2K = estimateCost(up.pricing, { resolution: '2K' })!
+    expect(atDefault).toEqual(at2K)
+    expect(at2K.max).toBeGreaterThan(at2K.min)
   })
 })

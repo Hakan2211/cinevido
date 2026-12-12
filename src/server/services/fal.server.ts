@@ -24,11 +24,13 @@ import {
   getVideoModelById,
   imageRenderSize,
   isGptImageModel,
+  isNanoBanana3,
 } from './types'
 import type {
   CharacterOrientation,
   GptImageQuality,
   Model3DConfig,
+  ThinkingLevel,
   VideoModelConfig,
 } from './types'
 
@@ -77,6 +79,12 @@ export interface ImageGenerationInput {
   outputFormat?: 'jpeg' | 'png' | 'webp' // Output format for GPT Image 2
   /** 'transparent' → RGBA PNG, sent only to models that support it */
   background?: 'transparent'
+  /** Named aspect ratio ("4:1"); sent as-is to models that declare it */
+  aspectRatio?: string
+  /** Resolution tier ("2K"); sent only to models that declare it */
+  resolution?: string
+  /** Nano Banana 3 `thinking_level` */
+  thinkingLevel?: ThinkingLevel
 }
 
 export type VideoGenerationType =
@@ -143,6 +151,25 @@ export interface FalImageResult {
   }
   seed?: number
   prompt?: string
+  /** token-billed models (Nano Banana 3): the request's real list price */
+  usage?: FalUsage
+}
+
+/** fal's `usage` block on token-billed results */
+export interface FalUsage {
+  input_tokens?: number
+  output_text_tokens?: number
+  output_image_tokens?: number
+  /** list price of the request in USD, before account-specific pricing */
+  cost?: number
+}
+
+/** The real price fal reports for a finished request, if it reports one */
+export function reportedCostUsd(result: unknown): number | null {
+  const cost = (result as { usage?: FalUsage } | null)?.usage?.cost
+  return typeof cost === 'number' && Number.isFinite(cost) && cost >= 0
+    ? cost
+    : null
 }
 
 export interface FalVideoResult {
@@ -676,6 +703,13 @@ export function buildImagePayload(
     payload.image_size = input.imageSizePreset || { width, height }
     payload.output_format = input.outputFormat || 'png'
   }
+  // === Nano Banana 3 - named aspect ratio (incl. 4:1 / 8:1 banners) ===
+  else if (config.aspectRatios) {
+    payload.aspect_ratio =
+      input.aspectRatio && config.aspectRatios.includes(input.aspectRatio)
+        ? input.aspectRatio
+        : aspect
+  }
   // === Nano Banana / FLUX 3 - aspect_ratio string ===
   else if (
     modelId.includes('nano-banana') ||
@@ -714,6 +748,12 @@ export function buildImagePayload(
   ) {
     payload.background = 'transparent'
     payload.output_format = 'png'
+  }
+  if (input.resolution && config.resolutions?.includes(input.resolution)) {
+    payload.resolution = input.resolution
+  }
+  if (config.supportsThinkingLevel && input.thinkingLevel) {
+    payload.thinking_level = input.thinkingLevel
   }
 
   return payload
@@ -801,8 +841,21 @@ export function buildVideoPayload(
 // Store for tracking mock job progress
 const mockJobs = new Map<
   string,
-  { startTime: number; type: 'image' | 'video' }
+  { startTime: number; type: 'image' | 'video'; modelId?: string }
 >()
+
+/**
+ * Mock `usage` for token-billed models: fal's own worked example (a 1K image,
+ * $0.0413468), so the real-cost path runs without a paid call
+ */
+export function mockNanoBanana3Usage(images = 1): FalUsage {
+  return {
+    input_tokens: 30,
+    output_text_tokens: 200,
+    output_image_tokens: 1120 * images,
+    cost: 0.0413468 * images,
+  }
+}
 
 function mockGenerateJob(modelId: string): GenerationJob {
   const requestId = `mock-${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -813,7 +866,7 @@ function mockGenerateJob(modelId: string): GenerationJob {
       ? 'video'
       : 'image'
 
-  mockJobs.set(requestId, { startTime: Date.now(), type })
+  mockJobs.set(requestId, { startTime: Date.now(), type, modelId })
 
   // Generate mock URLs that match the real Fal.ai format
   const mockBaseUrl = `https://queue.fal.run/${modelId}/requests/${requestId}`
@@ -868,6 +921,8 @@ function mockGetStatus(requestId: string): {
         ],
         seed: 12345,
         prompt: 'mock prompt',
+        ...(job.modelId &&
+          isNanoBanana3(job.modelId) && { usage: mockNanoBanana3Usage() }),
       } as FalImageResult,
     }
   }

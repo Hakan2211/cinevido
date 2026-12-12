@@ -20,7 +20,7 @@ import {
   buildImagePayload,
   buildVideoPayload,
 } from './fal.server'
-import { buildEditPayload } from './edit.server'
+import { buildEditPayload, buildUpscalePayload } from './edit.server'
 import { buildLayerizePayload } from './layerize.server'
 import { buildMusicPayload } from './music.server'
 import { buildSpeechPayload } from './tts.server'
@@ -34,7 +34,10 @@ import {
   MUSIC_MODELS,
   SFX_MODELS,
   TEXT_TO_3D_MODELS,
+  LAYERIZE_MODELS,
+  THINKING_LEVEL_VALUES,
   TTS_VOICES,
+  UPSCALE_MODELS,
   VIDEO_MODELS,
   aspectRatioToGptImageSize,
   isGptImageModel,
@@ -236,6 +239,30 @@ describe('catalog payloads match fal schemas', () => {
           )
           errors.push(...(await validate(m.id, cutout)))
         }
+        // Nano Banana 3: every named ratio, tier and thinking level
+        for (const aspectRatio of m.aspectRatios ?? []) {
+          const p = buildImagePayload(
+            { prompt: 'a banner', model: m.id, aspectRatio },
+            m.id,
+          )
+          errors.push(...(await validate(m.id, p)))
+        }
+        for (const resolution of m.resolutions ?? []) {
+          const p = buildImagePayload(
+            { prompt: 'a lighthouse', model: m.id, resolution },
+            m.id,
+          )
+          errors.push(...(await validate(m.id, p)))
+        }
+        if (m.supportsThinkingLevel) {
+          for (const thinkingLevel of THINKING_LEVEL_VALUES) {
+            const p = buildImagePayload(
+              { prompt: 'a lighthouse', model: m.id, thinkingLevel },
+              m.id,
+            )
+            errors.push(...(await validate(m.id, p)))
+          }
+        }
       }
       expect(errors).toEqual([])
     },
@@ -259,6 +286,21 @@ describe('catalog payloads match fal schemas', () => {
           errors.push(
             ...(await validate('bytedance/seedream/v5.5/layerize', payload)),
           )
+        }
+      }
+      // Nano Banana 3 Layer Decomposition: every count and tier we offer
+      for (const m of LAYERIZE_MODELS.filter((x) => x.exactCount)) {
+        for (const maxLayers of m.layerCounts) {
+          for (const resolution of [undefined, ...(m.resolutions ?? [])]) {
+            const payload = buildLayerizePayload({
+              imageUrl: IMG,
+              maxLayers,
+              prompt: 'the person, the table',
+              model: m.id,
+              resolution,
+            })
+            errors.push(...(await validate(m.id, payload)))
+          }
         }
       }
       expect(errors).toEqual([])
@@ -307,6 +349,50 @@ describe('catalog payloads match fal schemas', () => {
             m.id,
           )
           errors.push(...(await validate(m.id, cutout)))
+        }
+        for (const resolution of m.resolutions ?? []) {
+          const p = buildEditPayload(
+            {
+              prompt: 'make it night',
+              imageUrls: [IMG],
+              model: m.id,
+              resolution,
+            },
+            m.id,
+          )
+          errors.push(...(await validate(m.id, p)))
+        }
+        if (m.supportsThinkingLevel) {
+          for (const thinkingLevel of THINKING_LEVEL_VALUES) {
+            const p = buildEditPayload(
+              {
+                prompt: 'make it night',
+                imageUrls: [IMG],
+                model: m.id,
+                thinkingLevel,
+              },
+              m.id,
+            )
+            errors.push(...(await validate(m.id, p)))
+          }
+        }
+      }
+      expect(errors).toEqual([])
+    },
+    TIMEOUT,
+  )
+
+  live(
+    'upscale models (Nano Banana 3 Upsample tiers)',
+    async () => {
+      const errors: Array<string> = []
+      for (const m of UPSCALE_MODELS.filter((x) => x.resolutions)) {
+        for (const resolution of m.resolutions!) {
+          const payload = buildUpscalePayload(
+            { imageUrl: IMG, model: m.id, resolution },
+            m.id,
+          )
+          errors.push(...(await validate(m.id, payload)))
         }
       }
       expect(errors).toEqual([])

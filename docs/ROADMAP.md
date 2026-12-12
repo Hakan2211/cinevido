@@ -209,6 +209,29 @@ Built (items 4–7, 2026-11-12):
 - [x] **Director tools** (item 7): `splitIntoLayers` (Layerize on a project image, charged to the user's key at its ceiling like the lab — not the budget; the job is `processing` so the Studio's poller finishes it via the shared `services/layer-jobs.server.ts`) and `addLayersToTimeline` (free). `listAssets` shows a layer set as a short `layers` list instead of its whole metadata
 - [x] Tests: `layers-timeline.test.ts` (parallax, manifest stacking, migration, live text SVG/escaping/fit), `bible.test.ts` (cut-out state, packshots, recipe markers). Verified in `MOCK_GENERATION` mode: Make editable → live text in the viewer; To timeline → V1–V3 + T1, parallax visible when scrubbing, Inspector camera fields; Bible Cut out → spinner → cut-out badge + Undo; recipe switch → "Create · ≈ $0.052" (not pressed). `composePackshot` checked on generated test images. No paid run
 
+### Phase 8 — Nano Banana 3 (on fal 2026-12)
+Endpoints under `google/nano-banana-3`: text-to-image, `/edit`, `/upsample`,
+`/layer-decomposition`, `/segment`, `/svg-layering`, `/dense-perception`. All are
+**billed by tokens** (fal's pricing API says only "$1 per unit"): $1.764 input,
+$8.823 text/thinking output, $35.294 image output, per 1M tokens. The only published
+token count is fal's example: 1K image = 1,120 image tokens + 200 text = **$0.0413**.
+Every response carries `usage.cost`, the request's real list price.
+
+**8a — Text-to-image, Edit, Upsample, Layer decomposition ✅ (2026-12-12)**
+- [x] `PriceRule` kind `tokens` (`src/lib/pricing.ts`, `tokenImageCost`): a published tier is exact; an unpublished one is a range from the nearest published tier up to that count scaled by pixel area (`RESOLUTION_AREA`: 1K/2K/4K/8K = 1/4/16/64). Catalog helper `nanoBanana3Pricing(defaultResolution)` (types.ts). Price drift files token rules as "check by hand"
+- [x] Real cost: `reportedCostUsd(result)` (fal.server.ts). Image, edit and upscale jobs overwrite `estimatedCostUsd` with fal's `usage.cost` when they finish (`output.actualCost`), assets get `metadata.costUsd` (split over a batch) and `metadata.resolution`; cards show the real price. Layer sets the same. Mock mode returns fal's worked-example usage
+- [x] Catalog flags on `ModelConfig`: `resolutions` (first = default), `supportsThinkingLevel`, `aspectRatios` (now on the base type). Nano Banana 3 in `IMAGE_MODELS` (Hero, batch ≤4, all 14 ratios incl. 4:1 / 8:1, transparent) and `EDIT_MODELS` (Hero, 14 refs, transparent)
+- [x] Lab Create / Edit: **Resolution** (1K–8K, each tier shows its price; range note on unpublished tiers) and **Thinking** (Fast / Balanced / Careful = minimal / medium / high), shown only for models that declare them (`TokenOptions`)
+- [x] Upscale: **Nano Banana 3 Upsample** (`UPSCALE_MODELS`, `resolutions` 2K/4K/8K, default 2K) — `buildUpscalePayload` sends `image_urls` + `resolution`; button "Upscale to 4K"
+- [x] Layers: model choice. **Nano Banana 3 Layers** (`LAYERIZE_MODELS`, `exactCount`, `layerCounts` 2–5 + background, resolution tier). Full-canvas layers get box = whole canvas; background is layer 0. `layerizeModel` / `clampLayerCount` (lib/layers.ts); Seedream stays the default and the Director's engine
+- [x] Tests: token pricing (job-cost, layers), payloads + reported cost (catalog). Live schema check green for every ratio / tier / thinking level / upsample tier / layer count. Screens checked in `MOCK_GENERATION` mode; no generation was run (paid or mock)
+
+**8b — Later**
+- Segment as the engine for Bible "Cut out" and packshots (several objects in one call)
+- Edit with a mask (`mask_url`): brush-to-repaint in the Edit tab
+- Learned prices: once real 2K / 4K / 8K runs exist, quote from their `usage.cost` instead of the area ceiling
+- Not planned: SVG layering, dense perception (no consumer in the app yet)
+
 ---
 
 ## Decisions
@@ -333,3 +356,11 @@ Built (items 4–7, 2026-11-12):
   survive leaving the page (`useDraft`, memory + sessionStorage). Results are
   still saved only while the app is open somewhere; fal webhooks would lift
   that.
+- **2026-12-12** — Nano Banana 3 is token-billed and fal publishes a token count
+  only for 1K. Unpublished tiers are quoted as a range up to a pixel-area ceiling
+  (quote high, never low) rather than invented numbers, and the job's stored cost
+  is replaced by fal's own `usage.cost` when it returns. The thinking level is not
+  priced separately (text tokens, cents at most).
+- **2026-12-12** — Nano Banana 3 sub-endpoints slot into existing tabs (Upsample →
+  Upscale, Layer decomposition → Layers) instead of a new UI. SVG layering and
+  dense perception are left out until something in the app would use them.

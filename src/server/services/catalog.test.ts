@@ -5,7 +5,14 @@ import {
   formatRate,
   formatUsd,
 } from '../../lib/pricing'
-import { buildImagePayload, buildVideoPayload } from './fal.server'
+import {
+  buildImagePayload,
+  buildVideoPayload,
+  mockNanoBanana3Usage,
+  reportedCostUsd,
+} from './fal.server'
+import { buildEditPayload, buildUpscalePayload } from './edit.server'
+import { buildLayerizePayload } from './layerize.server'
 import {
   AUDIO_MODELS,
   DEFAULT_MODELS,
@@ -279,5 +286,80 @@ describe('pricing', () => {
     expect(formatEstimate({ min: 0.47, max: 0.47 })).toBe('≈ $0.47')
     expect(formatEstimate({ min: 0.01, max: 0.25 })).toBe('≈ $0.01–0.25')
     expect(formatEstimate(null)).toBeNull()
+  })
+})
+
+describe('Nano Banana 3', () => {
+  it('sends its named ratio, tier, thinking level and transparency', () => {
+    const p = buildImagePayload(
+      {
+        prompt: 'a banner',
+        model: 'google/nano-banana-3',
+        aspectRatio: '8:1',
+        resolution: '4K',
+        thinkingLevel: 'high',
+        background: 'transparent',
+        numImages: 2,
+      },
+      'google/nano-banana-3',
+    )
+    expect(p).toMatchObject({
+      aspect_ratio: '8:1',
+      resolution: '4K',
+      thinking_level: 'high',
+      background: 'transparent',
+      output_format: 'png',
+      num_images: 2,
+    })
+  })
+
+  it('never sends a resolution or thinking level to models without them', () => {
+    const p = buildImagePayload(
+      {
+        prompt: 'x',
+        model: 'google/nano-banana-2.1',
+        resolution: '4K',
+        thinkingLevel: 'high',
+      },
+      'google/nano-banana-2.1',
+    )
+    expect(p).not.toHaveProperty('resolution')
+    expect(p).not.toHaveProperty('thinking_level')
+    const e = buildEditPayload(
+      { prompt: 'x', imageUrls: ['u'], resolution: '8K' },
+      'google/nano-banana-3/edit',
+    )
+    expect(e.resolution).toBe('8K')
+  })
+
+  it('upsample takes a list and a tier, falling back to 2K', () => {
+    const id = 'google/nano-banana-3/upsample'
+    expect(
+      buildUpscalePayload({ imageUrl: 'u', resolution: '8K' }, id),
+    ).toEqual({ image_urls: ['u'], resolution: '8K', output_format: 'png' })
+    expect(buildUpscalePayload({ imageUrl: 'u' }, id).resolution).toBe('2K')
+  })
+
+  it('decomposition counts the background in num_layers (3–6)', () => {
+    const model = 'google/nano-banana-3/layer-decomposition'
+    expect(
+      buildLayerizePayload({ imageUrl: 'u', maxLayers: 3, model }).num_layers,
+    ).toBe(4)
+    expect(
+      buildLayerizePayload({ imageUrl: 'u', maxLayers: 30, model }).num_layers,
+    ).toBe(6)
+    // unset model stays Seedream
+    expect(
+      buildLayerizePayload({ imageUrl: 'u', maxLayers: 3 }),
+    ).toHaveProperty('max_images')
+  })
+
+  it("reads fal's reported cost and ignores anything else", () => {
+    expect(reportedCostUsd({ usage: mockNanoBanana3Usage() })).toBeCloseTo(
+      0.0413468,
+    )
+    expect(reportedCostUsd({ usage: { cost: 'x' } })).toBeNull()
+    expect(reportedCostUsd({})).toBeNull()
+    expect(reportedCostUsd(null)).toBeNull()
   })
 })

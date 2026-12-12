@@ -33,6 +33,7 @@ const RULE_UNIT: Record<string, string> = {
   perMinute: '/min',
   flat: '/run',
   range: '',
+  tokens: ' per 1M tokens',
 }
 
 function usd(n: number) {

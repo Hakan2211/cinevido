@@ -18,8 +18,11 @@ import {
   getEditModelById,
   getModelById,
   isGptImageEditModel,
+  isNanoBanana3,
 } from './types'
-import type { GptImageQuality } from './types'
+import type { GptImageQuality, ThinkingLevel } from './types'
+import { mockNanoBanana3Usage } from './fal.server'
+import type { FalUsage } from './fal.server'
 
 const MOCK_EDIT = process.env.MOCK_GENERATION === 'true'
 const FAL_API_URL = 'https://queue.fal.run'
@@ -55,11 +58,17 @@ export interface EditInput {
   aspectRatio?: string
   /** 'transparent' → RGBA PNG, sent only to models that support it */
   background?: 'transparent'
+  /** Resolution tier ("2K"); sent only to models that declare it */
+  resolution?: string
+  /** Nano Banana 3 `thinking_level` */
+  thinkingLevel?: ThinkingLevel
 }
 
 export interface UpscaleInput {
   imageUrl: string
   model?: string
+  /** Nano Banana 3 Upsample: target tier (2K / 4K / 8K) */
+  resolution?: string
   scale?: number // Scale factor (1-10 for SeedVR, 1-4 for Topaz)
   seed?: number
   outputFormat?: 'png' | 'jpg' | 'jpeg' | 'webp'
@@ -106,6 +115,8 @@ export interface FalEditResult {
     content_type: string
   }
   seed?: number
+  /** token-billed models (Nano Banana 3): the request's real list price */
+  usage?: FalUsage
 }
 
 // =============================================================================
@@ -459,11 +470,32 @@ export function buildEditPayload(input: EditInput, modelId: string) {
     payload.background = 'transparent'
     payload.output_format = 'png'
   }
+  if (input.resolution && config?.resolutions?.includes(input.resolution)) {
+    payload.resolution = input.resolution
+  }
+  if (config?.supportsThinkingLevel && input.thinkingLevel) {
+    payload.thinking_level = input.thinkingLevel
+  }
 
   return payload
 }
 
-function buildUpscalePayload(input: UpscaleInput, modelId: string) {
+// Exported for the schema check in services/payloads.live.test.ts
+export function buildUpscalePayload(input: UpscaleInput, modelId: string) {
+  // Nano Banana 3 Upsample: a list of images and a target tier, no factor
+  if (isNanoBanana3(modelId)) {
+    const config = getModelById(modelId, UPSCALE_MODELS)
+    const tiers = config?.resolutions ?? []
+    return {
+      image_urls: [input.imageUrl],
+      resolution:
+        input.resolution && tiers.includes(input.resolution)
+          ? input.resolution
+          : (tiers[0] ?? '2K'),
+      output_format: 'png',
+    }
+  }
+
   const payload: Record<string, unknown> = {
     image_url: input.imageUrl,
   }
@@ -535,12 +567,13 @@ const mockEditJobs = new Map<
   {
     startTime: number
     editType: 'edit' | 'upscale'
+    modelId: string
   }
 >()
 
 function mockEditJob(modelId: string, editType: 'edit' | 'upscale'): EditJob {
   const requestId = `mock-edit-${Date.now()}-${Math.random().toString(36).slice(2)}`
-  mockEditJobs.set(requestId, { startTime: Date.now(), editType })
+  mockEditJobs.set(requestId, { startTime: Date.now(), editType, modelId })
 
   // Generate mock URLs that match the real Fal.ai format
   const mockBaseUrl = `https://queue.fal.run/${modelId}/requests/${requestId}`
@@ -604,6 +637,7 @@ function mockGetEditStatus(requestId: string): {
         },
       ],
       seed: 12345,
+      ...(isNanoBanana3(job.modelId) && { usage: mockNanoBanana3Usage() }),
     },
   }
 }

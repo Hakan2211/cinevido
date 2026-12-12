@@ -17,6 +17,7 @@ import {
   generateImage,
   getImageModels,
   getJobStatus,
+  reportedCostUsd,
 } from './services/fal.server'
 import sharp from 'sharp'
 import { uploadBuffer, uploadFromUrl } from './services/bunny.server'
@@ -31,6 +32,7 @@ import {
   DEFAULT_MODELS,
   GPT_IMAGE_QUALITY_VALUES,
   IMAGE_MODELS,
+  THINKING_LEVEL_VALUES,
   getModelById,
 } from './services/types'
 import type { FalImageResult } from './services/fal.server'
@@ -53,6 +55,10 @@ const generateImageSchema = z.object({
   imageSizePreset: z.string().optional(),
   outputFormat: z.enum(['jpeg', 'png', 'webp']).optional(),
   background: z.literal('transparent').optional(),
+  // Nano Banana 3: named aspect ratio, resolution tier, thinking level
+  aspectRatio: z.string().max(10).optional(),
+  resolution: z.enum(['1K', '2K', '4K', '8K']).optional(),
+  thinkingLevel: z.enum(THINKING_LEVEL_VALUES).optional(),
 })
 
 const listImagesSchema = z.object({
@@ -125,6 +131,9 @@ export const generateImageFn = createServerFn({ method: 'POST' })
         imageSizePreset: data.imageSizePreset,
         outputFormat: data.outputFormat,
         background: data.background,
+        aspectRatio: data.aspectRatio,
+        resolution: data.resolution,
+        thinkingLevel: data.thinkingLevel,
       },
       userApiKey,
     )
@@ -150,12 +159,16 @@ export const generateImageFn = createServerFn({ method: 'POST' })
           imageSizePreset: data.imageSizePreset,
           outputFormat: data.outputFormat,
           background: data.background,
+          aspectRatio: data.aspectRatio,
+          resolution: data.resolution,
+          thinkingLevel: data.thinkingLevel,
         }),
         estimatedCostUsd: imageJobCost(modelId, {
           width: data.width || 1024,
           height: data.height || 1024,
           quality: data.quality,
           numImages,
+          resolution: data.resolution,
         }),
         externalId: job.requestId,
         // Store Fal.ai URLs for reliable status polling
@@ -295,6 +308,8 @@ export const getImageJobStatusFn = createServerFn({ method: 'GET' })
 
           // Get user's storage config (if configured, uploads go to their Bunny zone)
           const storageConfig = await getUserStorageConfig(context.user.id)
+          // Token-billed models report what the request really cost
+          const actualCost = reportedCostUsd(result)
 
           // Process each image in the result
           for (let i = 0; i < allImages.length; i++) {
@@ -350,6 +365,12 @@ export const getImageJobStatusFn = createServerFn({ method: 'GET' })
                   batchSize: allImages.length,
                   transparent:
                     inputData.background === 'transparent' || undefined,
+                  resolution: inputData.resolution,
+                  // fal's real price, split evenly over the batch
+                  costUsd:
+                    actualCost !== null
+                      ? actualCost / allImages.length
+                      : undefined,
                 }),
               },
             })
@@ -370,7 +391,9 @@ export const getImageJobStatusFn = createServerFn({ method: 'GET' })
             data: {
               status: 'completed',
               progress: 100,
+              ...(actualCost !== null && { estimatedCostUsd: actualCost }),
               output: JSON.stringify({
+                actualCost: actualCost !== null || undefined,
                 url: primaryAsset.url,
                 assetId: primaryAsset.id,
                 width: primaryAsset.width,

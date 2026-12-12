@@ -43,6 +43,7 @@ import type {
   GptImageQuality,
   ModelConfig,
   SeedvrTargetResolution,
+  ThinkingLevel,
   TopazModelType,
   UpscaleModelConfig,
 } from '@/server/services/types'
@@ -54,6 +55,7 @@ import {
   IMAGE_MODELS,
   LAYERIZE_MODELS,
   SEEDVR_TARGET_RESOLUTIONS,
+  THINKING_LEVELS,
   TOPAZ_MODELS,
   UPSCALE_MODELS,
   aspectRatioToGptImageSize,
@@ -109,13 +111,15 @@ import type { CardAction, SlotImage } from '@/components/generate'
 import { downloadFile, generateFilename } from '@/lib/download'
 import { PROMPT_MAX } from '@/lib/prompt-limits'
 import { estimateCost, formatEstimate, formatUsd } from '@/lib/pricing'
+import type { PriceRule } from '@/lib/pricing'
 import {
   DEFAULT_LAYER_COUNT,
   LAYER_COMPOSITE_MODEL,
-  LAYER_COUNTS,
+  clampLayerCount,
   layerSetOf,
   layerizeCeiling,
   layerizeCost,
+  layerizeModel,
 } from '@/lib/layers'
 import type { LayerSet } from '@/lib/layers'
 import { LayerComposite, LayerStack } from '@/components/images/LayerStack'
@@ -156,6 +160,19 @@ const ASPECT_RATIOS = [
   { id: '9:16', width: 576, height: 1024 },
 ]
 
+/** Dimensions for any "w:h" ratio at about one megapixel (Nano Banana 3's wide shapes) */
+function ratioDims(ratio: string): { width: number; height: number } {
+  const preset = ASPECT_RATIOS.find((r) => r.id === ratio)
+  if (preset) return preset
+  const [w, h] = ratio.split(':').map(Number)
+  if (!w || !h) return ASPECT_RATIOS[0]
+  const r = w / h
+  return {
+    width: Math.round(Math.sqrt(1_048_576 * r)),
+    height: Math.round(Math.sqrt(1_048_576 / r)),
+  }
+}
+
 const SEEDVR_SCALES = [2, 3, 4, 6, 8, 10] as const
 const TOPAZ_SCALES = [1, 2, 3, 4] as const
 const SUBJECTS = ['All', 'Foreground', 'Background'] as const
@@ -182,6 +199,10 @@ interface ImageMetadata {
   transparent?: boolean
   /** set on a Layerize result: the base image plus every layer */
   layerSet?: LayerSet
+  /** Nano Banana 3: the resolution tier it was rendered at */
+  resolution?: string
+  /** what fal reported the image really cost (token-billed models) */
+  costUsd?: number
 }
 
 interface GeneratedImage {
@@ -228,8 +249,14 @@ function modelTitle(modelId: string | null): string {
   return config.name
 }
 
-/** Estimated cost of one finished image (fal doesn't report it back) */
+/**
+ * Cost of one finished image: fal's real price where it reported one
+ * (Nano Banana 3), otherwise our estimate
+ */
 function imageCost(image: GeneratedImage): string | null {
+  if (typeof image.metadata?.costUsd === 'number') {
+    return formatUsd(image.metadata.costUsd)
+  }
   const set = layerSetOf(image.metadata)
   if (set && image.model && LAYERIZE_MODELS.some((m) => m.id === image.model)) {
     const label = formatEstimate(
@@ -237,6 +264,8 @@ function imageCost(image: GeneratedImage): string | null {
         outputs: set.layers.length,
         width: set.width,
         height: set.height,
+        modelId: image.model,
+        resolution: image.metadata?.resolution,
       }),
     )
     return label?.replace('≈ ', '') ?? null
@@ -249,7 +278,7 @@ function imageCost(image: GeneratedImage): string | null {
       height: image.metadata?.height,
       quality: image.metadata?.quality,
       inputImages: image.metadata?.inputImages,
-      resolution: '1K',
+      resolution: image.metadata?.resolution ?? '1K',
     }),
   )
   return label?.replace('≈ ', '') ?? null
@@ -315,6 +344,20 @@ function ImagesPage() {
     'images.editTransparentBg',
     false,
   )
+  // Nano Banana 3: resolution tier and thinking level
+  const [resolution, setResolution] = useDraft('images.resolution', '1K')
+  const [thinking, setThinking] = useDraft<ThinkingLevel>(
+    'images.thinking',
+    'medium',
+  )
+  const [editResolution, setEditResolution] = useDraft(
+    'images.editResolution',
+    '1K',
+  )
+  const [editThinking, setEditThinking] = useDraft<ThinkingLevel>(
+    'images.editThinking',
+    'medium',
+  )
 
   // ---- Edit ----
   const [editPrompt, setEditPrompt] = useDraft('images.editPrompt', '')
@@ -350,6 +393,10 @@ function ImagesPage() {
   const [targetResolution, setTargetResolution] =
     useDraft<SeedvrTargetResolution>('images.targetResolution', '1080p')
   const [noiseScale, setNoiseScale] = useDraft('images.noiseScale', 0.1)
+  const [upscaleResolution, setUpscaleResolution] = useDraft(
+    'images.upscaleResolution',
+    '2K',
+  )
   const [topazModel, setTopazModel] = useDraft<TopazModelType>(
     'images.topazModel',
     'Standard V2',
@@ -382,6 +429,14 @@ function ImagesPage() {
     DEFAULT_LAYER_COUNT,
   )
   const [layersText, setLayersText] = useDraft('images.layersText', false)
+  const [layersModel, setLayersModel] = useDraft<string>(
+    'images.layersModel',
+    LAYERIZE_MODELS[0].id,
+  )
+  const [layersResolution, setLayersResolution] = useDraft(
+    'images.layersResolution',
+    '2K',
+  )
   const [openSetId, setOpenSetId] = useState<string | null>(null)
 
   // ---- UI ----
@@ -432,7 +487,19 @@ function ImagesPage() {
     : null
   const dims = isCustomSize
     ? { width: gptCustomWidth, height: gptCustomHeight }
-    : (ASPECT_RATIOS.find((r) => r.id === aspectRatio) ?? ASPECT_RATIOS[0])
+    : ratioDims(aspectRatio)
+  // Models that declare named ratios (Nano Banana 3) get all of them
+  const modelRatios = selectedModel?.aspectRatios
+  const createRatios = modelRatios ?? [
+    ...ASPECT_RATIOS.map((r) => r.id),
+    ...(isGpt ? ['custom'] : []),
+  ]
+  const createResolution = pickTier(selectedModel?.resolutions, resolution)
+  const editTier = pickTier(selectedEditModel?.resolutions, editResolution)
+  const upscaleTier = pickTier(
+    selectedUpscaleModel?.resolutions,
+    upscaleResolution,
+  )
   const batch = selectedModel?.supportsNumImages ? numImages : 1
   const isSeedVR = upscaleModel.includes('seedvr')
   const isTopaz = upscaleModel.includes('topaz')
@@ -450,7 +517,7 @@ function ImagesPage() {
       width: renderDims.width,
       height: renderDims.height,
       quality: isGpt ? gptQuality : undefined,
-      resolution: '1K',
+      resolution: createResolution ?? '1K',
     }),
   )
   // Edits are priced per output image; megapixel models assume ~1MP output.
@@ -459,16 +526,26 @@ function ImagesPage() {
     estimateCost(selectedEditModel?.pricing, {
       quality: isGptEdit ? gptEditQuality : undefined,
       inputImages: Math.max(1, editRefs.length),
-      resolution: '1K',
+      resolution: editTier ?? '1K',
     }),
   )
-  // Layerize bills every returned layer: show the ceiling (all slots used)
+  // Seedream bills every returned layer: show the ceiling (all slots used).
+  // Nano Banana 3 returns exactly the count asked for.
+  const selectedLayersModel = layerizeModel(layersModel)
+  const layersN = clampLayerCount(selectedLayersModel.id, layersCount)
+  const layersTier = pickTier(selectedLayersModel.resolutions, layersResolution)
   const layersCeiling = layerizeCeiling({
-    maxLayers: layersCount,
+    maxLayers: layersN,
     width: layersSource?.metadata?.width,
     height: layersSource?.metadata?.height,
+    modelId: selectedLayersModel.id,
+    resolution: layersTier,
   })
-  const layersCost = layersCeiling ? `≤ ${formatUsd(layersCeiling.max)}` : null
+  const layersCost = !layersCeiling
+    ? null
+    : selectedLayersModel.exactCount
+      ? formatEstimate(layersCeiling)
+      : `≤ ${formatUsd(layersCeiling.max)}`
   // Upscalers bill output megapixels
   const upscaleOut = useMemo(() => {
     const w = upscaleSource?.metadata?.width ?? 1024
@@ -480,7 +557,10 @@ function ImagesPage() {
     return { width: w * upscaleScale, height: h * upscaleScale }
   }, [upscaleSource, isSeedVR, upscaleMode, targetResolution, upscaleScale])
   const upscaleCost = formatEstimate(
-    estimateCost(selectedUpscaleModel?.pricing, upscaleOut),
+    estimateCost(selectedUpscaleModel?.pricing, {
+      ...upscaleOut,
+      resolution: upscaleTier,
+    }),
   )
 
   // ---- Library ----
@@ -647,6 +727,11 @@ function ImagesPage() {
             : undefined,
         outputFormat: isGpt ? gptOutputFormat : undefined,
         background: createTransparent ? 'transparent' : undefined,
+        aspectRatio: modelRatios ? aspectRatio : undefined,
+        resolution: createResolution,
+        thinkingLevel: selectedModel.supportsThinkingLevel
+          ? thinking
+          : undefined,
       },
     })
   }
@@ -664,6 +749,10 @@ function ImagesPage() {
           : undefined,
         outputFormat: isGptEdit ? gptEditOutputFormat : undefined,
         background: editTransparent ? 'transparent' : undefined,
+        resolution: editTier,
+        thinkingLevel: selectedEditModel.supportsThinkingLevel
+          ? editThinking
+          : undefined,
       },
     })
   }
@@ -678,6 +767,7 @@ function ImagesPage() {
         sourceAssetId: upscaleSource.id,
         sourceWidth: upscaleSource.metadata?.width,
         sourceHeight: upscaleSource.metadata?.height,
+        resolution: upscaleTier,
         ...(isSeedVR && {
           upscaleMode,
           targetResolution:
@@ -709,8 +799,12 @@ function ImagesPage() {
         imageUrl: layersSource.url,
         sourceAssetId: layersSource.id,
         prompt: layersPrompt.trim() || undefined,
-        maxLayers: layersCount,
-        textRecognition: layersText || undefined,
+        maxLayers: layersN,
+        textRecognition:
+          (selectedLayersModel.supportsTextRecognition && layersText) ||
+          undefined,
+        model: selectedLayersModel.id,
+        resolution: layersTier as '1K' | '2K' | '4K' | '8K' | undefined,
         sourceWidth: layersSource.metadata?.width,
         sourceHeight: layersSource.metadata?.height,
       },
@@ -763,7 +857,12 @@ function ImagesPage() {
     const next = IMAGE_MODELS.find((m) => m.id === id)
     if (!next?.supportsNumImages) setNumImages(1)
     else if (numImages > (next.maxNumImages ?? 4)) setNumImages(1)
-    if (!isGptImageModel(id) && aspectRatio === 'custom') setAspectRatio('1:1')
+    const ratios =
+      next?.aspectRatios ??
+      ASPECT_RATIOS.map((r) => r.id).concat(
+        isGptImageModel(id) ? ['custom'] : [],
+      )
+    if (!ratios.includes(aspectRatio)) setAspectRatio('1:1')
     setGptQuality((q) => clampGptImageQuality(id, q))
   }
 
@@ -931,14 +1030,20 @@ function ImagesPage() {
         costLabel={layersCost}
         disabled={!canLayerize}
         onClick={handleLayerize}
-        hint="Billed per returned layer · the most it can cost is shown"
+        hint={
+          selectedLayersModel.exactCount
+            ? 'Billed by tokens per layer · the real price is saved'
+            : 'Billed per returned layer · the most it can cost is shown'
+        }
       />
     ) : (
       <GenerateButton
         label={
-          isSeedVR && upscaleMode === 'target'
-            ? `Upscale to ${targetResolution}`
-            : `Upscale ${upscaleScale}×`
+          upscaleTier
+            ? `Upscale to ${upscaleTier}`
+            : isSeedVR && upscaleMode === 'target'
+              ? `Upscale to ${targetResolution}`
+              : `Upscale ${upscaleScale}×`
         }
         icon={ArrowUpCircle}
         busy={upscaleMutation.isPending}
@@ -984,10 +1089,8 @@ function ImagesPage() {
 
             <Field label="Aspect ratio">
               <AspectCards
-                ratios={[
-                  ...ASPECT_RATIOS.map((r) => r.id),
-                  ...(isGpt ? ['custom'] : []),
-                ]}
+                ratios={createRatios}
+                columns={createRatios.length > 6 ? 5 : 3}
                 value={aspectRatio}
                 onChange={setAspectRatio}
                 labels={{ custom: 'Custom' }}
@@ -1041,6 +1144,19 @@ function ImagesPage() {
                 onQualityChange={setGptQuality}
                 format={gptOutputFormat}
                 onFormatChange={setGptOutputFormat}
+              />
+            )}
+
+            {selectedModel && createResolution && (
+              <TokenOptions
+                tiers={selectedModel.resolutions!}
+                resolution={createResolution}
+                onResolutionChange={setResolution}
+                pricing={selectedModel.pricing}
+                thinking={
+                  selectedModel.supportsThinkingLevel ? thinking : undefined
+                }
+                onThinkingChange={setThinking}
               />
             )}
 
@@ -1135,6 +1251,21 @@ function ImagesPage() {
               />
             </Field>
 
+            {selectedEditModel && editTier && (
+              <TokenOptions
+                tiers={selectedEditModel.resolutions!}
+                resolution={editTier}
+                onResolutionChange={setEditResolution}
+                pricing={selectedEditModel.pricing}
+                thinking={
+                  selectedEditModel.supportsThinkingLevel
+                    ? editThinking
+                    : undefined
+                }
+                onThinkingChange={setEditThinking}
+              />
+            )}
+
             {selectedEditModel?.supportsTransparentBackground && (
               <TransparentBackgroundSwitch
                 checked={editTransparentBg}
@@ -1170,9 +1301,27 @@ function ImagesPage() {
                 <EmptyImageDrop
                   onPick={() => setPickerFor('layers')}
                   title="Choose an image to split"
-                  hint="512–6000 px · upload or pick from your library"
+                  hint={
+                    selectedLayersModel.exactCount
+                      ? 'Upload or pick from your library'
+                      : '512–6000 px · upload or pick from your library'
+                  }
                 />
               )}
+            </Field>
+
+            <Field label="Model">
+              <ModelRadioList
+                models={LAYERIZE_MODELS}
+                value={selectedLayersModel.id}
+                onChange={(id) => {
+                  setLayersModel(id)
+                  const next = layerizeModel(id)
+                  if (!next.layerCounts.includes(layersCount)) {
+                    setLayersCount(next.defaultLayers)
+                  }
+                }}
+              />
             </Field>
 
             <Field label="What to separate" hint="optional">
@@ -1186,30 +1335,42 @@ function ImagesPage() {
               />
             </Field>
 
-            <Field label="Up to">
+            <Field label={selectedLayersModel.exactCount ? 'Layers' : 'Up to'}>
               <Segmented
-                options={LAYER_COUNTS.map((n) => ({
+                options={selectedLayersModel.layerCounts.map((n) => ({
                   value: n,
                   label: `${n} layers`,
                 }))}
-                value={layersCount}
+                value={layersN}
                 onChange={setLayersCount}
               />
               <p className="mt-2 text-xs text-muted-foreground">
-                More layers split finer. fal bills each returned layer plus the
-                base, so the price shown is the most it can cost.
+                {selectedLayersModel.exactCount
+                  ? 'Each layer covers the whole frame, plus a background with the gaps behind them filled in — good for parallax shots.'
+                  : 'More layers split finer. fal bills each returned layer plus the base, so the price shown is the most it can cost.'}
               </p>
             </Field>
 
-            <div className="flex items-center justify-between gap-4 rounded-xl border border-border px-4 py-3">
-              <div>
-                <p className="text-sm font-medium">Read text</p>
-                <p className="text-xs text-muted-foreground">
-                  Text layers come back with their words, colour and font
-                </p>
+            {layersTier && selectedLayersModel.resolutions && (
+              <TokenOptions
+                tiers={selectedLayersModel.resolutions}
+                resolution={layersTier}
+                onResolutionChange={setLayersResolution}
+                pricing={selectedLayersModel.pricing}
+              />
+            )}
+
+            {selectedLayersModel.supportsTextRecognition && (
+              <div className="flex items-center justify-between gap-4 rounded-xl border border-border px-4 py-3">
+                <div>
+                  <p className="text-sm font-medium">Read text</p>
+                  <p className="text-xs text-muted-foreground">
+                    Text layers come back with their words, colour and font
+                  </p>
+                </div>
+                <Switch checked={layersText} onCheckedChange={setLayersText} />
               </div>
-              <Switch checked={layersText} onCheckedChange={setLayersText} />
-            </div>
+            )}
           </>
         )}
 
@@ -1226,7 +1387,8 @@ function ImagesPage() {
               ) : (
                 <EmptyImageDrop onPick={() => setPickerFor('upscale')} />
               )}
-              {upscaleSource?.metadata?.width &&
+              {!upscaleTier &&
+                upscaleSource?.metadata?.width &&
                 upscaleSource.metadata.height && (
                   <p className="mt-2 text-xs tabular-nums text-muted-foreground">
                     {upscaleSource.metadata.width} ×{' '}
@@ -1241,9 +1403,23 @@ function ImagesPage() {
                 models={UPSCALE_MODELS}
                 value={upscaleModel}
                 onChange={handleUpscaleModelChange}
-                footnote="Billed on the output image's megapixels."
+                footnote={
+                  upscaleTier
+                    ? 'Billed by tokens at the chosen resolution.'
+                    : "Billed on the output image's megapixels."
+                }
               />
             </Field>
+
+            {selectedUpscaleModel && upscaleTier && (
+              <TokenOptions
+                tiers={selectedUpscaleModel.resolutions!}
+                resolution={upscaleTier}
+                onResolutionChange={setUpscaleResolution}
+                pricing={selectedUpscaleModel.pricing}
+                note="Keeps the composition and aspect ratio. 8K needs a source of about 2K or more."
+              />
+            )}
 
             {isSeedVR && (
               <>
@@ -1529,6 +1705,90 @@ const GRID = 'grid grid-cols-2 gap-5 md:grid-cols-3 2xl:grid-cols-4'
 // =============================================================================
 // Pieces
 // =============================================================================
+
+/** The model's tier if it offers `wanted`, else its default; undefined when it has none */
+function pickTier(
+  tiers: ReadonlyArray<string> | undefined,
+  wanted: string,
+): string | undefined {
+  if (!tiers?.length) return undefined
+  return tiers.includes(wanted) ? wanted : tiers[0]
+}
+
+/**
+ * Resolution tier (and thinking level) for token-billed models — Nano Banana
+ * 3. Each tier shows its price; tiers fal has published no token count for
+ * show a range, and the real price is saved on the image after the run.
+ */
+function TokenOptions({
+  tiers,
+  resolution,
+  onResolutionChange,
+  pricing,
+  thinking,
+  onThinkingChange,
+  note,
+}: {
+  tiers: ReadonlyArray<string>
+  resolution: string
+  onResolutionChange: (tier: string) => void
+  pricing: PriceRule | undefined
+  thinking?: ThinkingLevel
+  onThinkingChange?: (level: ThinkingLevel) => void
+  note?: string
+}) {
+  const price = (tier: string) =>
+    formatEstimate(estimateCost(pricing, { resolution: tier }))?.replace(
+      '≈ ',
+      '',
+    ) ?? ''
+  const tierPrice = estimateCost(pricing, { resolution })
+  const exactTier =
+    !!tierPrice && Math.abs(tierPrice.max - tierPrice.min) < 0.0005
+  return (
+    <>
+      <Field
+        label="Resolution"
+        aside={
+          <span className="text-xs tabular-nums text-muted-foreground">
+            {price(resolution)} / image
+          </span>
+        }
+      >
+        <Segmented
+          size="sm"
+          options={tiers.map((t) => ({
+            value: t,
+            label: t,
+            title: `${t} · ${price(t)} per image`,
+          }))}
+          value={resolution}
+          onChange={onResolutionChange}
+        />
+        <p className="mt-2 text-xs text-muted-foreground">
+          {note ? `${note} ` : ''}
+          {exactTier
+            ? 'Billed by tokens; the real price is saved on the image.'
+            : 'Billed by tokens. fal publishes no token count for this size yet, so this is a range up to a pixel-area ceiling. The real price is saved on the image.'}
+        </p>
+      </Field>
+      {thinking && onThinkingChange && (
+        <Field label="Thinking">
+          <Segmented
+            size="sm"
+            options={THINKING_LEVELS.map((l) => ({
+              value: l.id as ThinkingLevel,
+              label: l.name,
+              title: l.description,
+            }))}
+            value={thinking}
+            onChange={onThinkingChange}
+          />
+        </Field>
+      )}
+    </>
+  )
+}
 
 /** Seedream 5.5's `background: 'transparent'` — RGBA PNG output */
 function TransparentBackgroundSwitch({

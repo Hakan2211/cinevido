@@ -1,13 +1,18 @@
 /**
- * Seedream 5.5 Layerize via fal's queue: one image in, a base image plus
- * cut-out PNG layers out (each with z order, bounding box, name, description
- * and, optionally, recognised text).
+ * Layer splitting via fal's queue, two engines:
+ * - Seedream 5.5 Layerize: one image in, a base image plus cut-out PNG layers
+ *   out (each with z order, bounding box, name, description and, optionally,
+ *   recognised text).
+ * - Nano Banana 3 Layer Decomposition: an exact number of full-canvas RGBA
+ *   layers, layer 0 being the background with the gaps filled in.
  *
  * Runs on the user's own fal key (BYOK). MOCK_GENERATION=true returns
  * placeholder layers without calling fal.
  */
 
 import { DEFAULT_MODELS, LAYERIZE_MODELS } from './types'
+import { mockNanoBanana3Usage } from './fal.server'
+import type { FalUsage } from './fal.server'
 
 const MOCK = process.env.MOCK_GENERATION === 'true'
 const FAL_QUEUE_URL = 'https://queue.fal.run'
@@ -19,6 +24,10 @@ export interface LayerizeInput {
   /** layers to return, not counting the base */
   maxLayers: number
   textRecognition?: boolean
+  /** a LAYERIZE_MODELS id; unset → Seedream 5.5 Layerize */
+  model?: string
+  /** Nano Banana 3: resolution tier */
+  resolution?: string
 }
 
 export interface FalLayerImage {
@@ -42,7 +51,21 @@ export interface FalLayer {
 
 export interface FalLayerizeResult {
   images?: Array<FalLayerImage>
-  layers?: Array<FalLayer>
+  /** Seedream: FalLayer objects; Nano Banana 3: plain images in z order */
+  layers?: Array<FalLayer | FalLayerImage>
+  /** Nano Banana 3: the request's real list price */
+  usage?: FalUsage
+}
+
+export function layerizeModelId(model?: string): string {
+  return LAYERIZE_MODELS.some((m) => m.id === model)
+    ? model!
+    : DEFAULT_MODELS.layerize
+}
+
+function isDecomposition(model?: string) {
+  return !!LAYERIZE_MODELS.find((m) => m.id === layerizeModelId(model))
+    ?.exactCount
 }
 
 export interface LayerizeJob {
@@ -54,7 +77,23 @@ export interface LayerizeJob {
 
 // Exported for the schema check in services/payloads.live.test.ts
 export function buildLayerizePayload(input: LayerizeInput) {
-  const model = LAYERIZE_MODELS[0]
+  const id = layerizeModelId(input.model)
+  const model = LAYERIZE_MODELS.find((m) => m.id === id)!
+  if (model.exactCount) {
+    // Nano Banana 3: num_layers counts the background (3–6)
+    const payload: Record<string, unknown> = {
+      image_url: input.imageUrl,
+      num_layers: Math.min(
+        model.maxOutputs,
+        Math.max(3, Math.round(input.maxLayers) + 1),
+      ),
+    }
+    if (input.prompt?.trim()) payload.prompt = input.prompt.trim()
+    if (input.resolution && model.resolutions?.includes(input.resolution)) {
+      payload.resolution = input.resolution
+    }
+    return payload
+  }
   const payload: Record<string, unknown> = {
     image_url: input.imageUrl,
     // `auto` keeps each element's aspect ratio and the base at source size
@@ -72,6 +111,7 @@ export async function submitLayerize(
   input: LayerizeInput,
   apiKey: string,
 ): Promise<LayerizeJob> {
+  const modelId = layerizeModelId(input.model)
   if (MOCK) {
     const id = `mock-layerize-${Date.now()}`
     mockJobs.set(id, { started: Date.now(), input })
@@ -82,7 +122,7 @@ export async function submitLayerize(
     }
   }
 
-  const res = await fetch(`${FAL_QUEUE_URL}/${DEFAULT_MODELS.layerize}`, {
+  const res = await fetch(`${FAL_QUEUE_URL}/${modelId}`, {
     method: 'POST',
     headers: {
       Authorization: `Key ${apiKey}`,
@@ -159,6 +199,20 @@ function mockStatus(statusUrl: string) {
   mockJobs.delete(id)
   const W = 1536
   const H = 1024
+  if (isDecomposition(job.input.model)) {
+    // full-canvas layers, background first; fal's worked-example price each
+    const n = Math.max(3, job.input.maxLayers + 1)
+    const names = ['Background', 'Person', 'Table with cups', 'Plant', 'Lamp']
+    const layers: Array<FalLayerImage> = Array.from({ length: n }, (_, i) => ({
+      url: `https://placehold.co/${W}x${H}/${i === 0 ? '1a1a1d/6b6b70' : '3a3a40/e5e5e5'}/png?text=${encodeURIComponent(names[i] ?? `Layer ${i}`)}`,
+      width: W,
+      height: H,
+    }))
+    return {
+      status: 'completed' as const,
+      result: { layers, usage: mockNanoBanana3Usage(n) },
+    }
+  }
   const boxes: Array<[number, number, number, number, string]> = [
     [180, 260, 700, 900, 'Person'],
     [820, 420, 1300, 880, 'Table with cups'],

@@ -60,6 +60,57 @@ export type PriceRule =
     }
   /** token-billed or otherwise unpredictable — we only show a typical range */
   | { kind: 'range'; min: number; max: number; per: 'image' | 'run' }
+  /**
+   * Billed by tokens at published rates (USD per 1M tokens): Nano Banana 3.
+   * `imageTokens` holds the output image tokens per image fal has actually
+   * published, by resolution (1K = 1,120 in fal's own worked example).
+   * A resolution without a published count is quoted as a range: from the
+   * nearest known count below it to that count scaled by pixel area — quote
+   * high, never low. `textTokens` is the text/thinking output of a typical run
+   * (fal's example: 200). The real price comes back as `usage.cost` and is
+   * stored on the job when it finishes.
+   */
+  | {
+      kind: 'tokens'
+      rates: { input: number; textOutput: number; imageOutput: number }
+      imageTokens: Record<string, number>
+      textTokens: number
+      /** what the endpoint renders when no resolution is sent */
+      defaultResolution: string
+    }
+
+/** Pixel area of each resolution tier relative to 1K (fal's tiers are by area) */
+export const RESOLUTION_AREA: Record<string, number> = {
+  '1K': 1,
+  '2K': 4,
+  '4K': 16,
+  '8K': 64,
+}
+
+/** One output image of a token-billed model at a resolution, as a range */
+export function tokenImageCost(
+  rule: Extract<PriceRule, { kind: 'tokens' }>,
+  resolution?: string,
+): CostEstimate {
+  const res = resolution ?? rule.defaultResolution
+  const text = (rule.textTokens * rule.rates.textOutput) / 1_000_000
+  const image = (tokens: number) =>
+    (tokens * rule.rates.imageOutput) / 1_000_000
+  const known = rule.imageTokens[res]
+  if (known !== undefined) return exact(image(known) + text)
+  // the largest published tier at or below this one
+  const area = RESOLUTION_AREA[res] ?? 1
+  const below = Object.entries(rule.imageTokens)
+    .filter(([r]) => (RESOLUTION_AREA[r] ?? Infinity) <= area)
+    .sort((a, b) => RESOLUTION_AREA[b[0]] - RESOLUTION_AREA[a[0]])[0]
+  if (!below) return exact(text)
+  const [baseRes, baseTokens] = below
+  const scale = area / RESOLUTION_AREA[baseRes]
+  return {
+    min: image(baseTokens) + text,
+    max: image(baseTokens * scale) + text,
+  }
+}
 
 export interface CostParams {
   numImages?: number
@@ -142,6 +193,10 @@ export function estimateCost(
       const n = rule.per === 'image' ? images : 1
       return { min: rule.min * n, max: rule.max * n }
     }
+    case 'tokens': {
+      const each = tokenImageCost(rule, params.resolution)
+      return { min: each.min * images, max: each.max * images }
+    }
   }
 }
 
@@ -204,6 +259,13 @@ export function formatRate(rule: PriceRule | undefined): string | null {
     }
     case 'range':
       return `${formatRateUsd(rule.min)}–${formatRateUsd(rule.max).replace('$', '')}/${rule.per === 'image' ? 'img' : 'run'}`
+    case 'tokens': {
+      // the default resolution's price, like every other list rate
+      const each = tokenImageCost(rule)
+      return Math.abs(each.max - each.min) < 0.0005
+        ? `${formatRateUsd(each.min)}/img`
+        : `${formatRateUsd(each.min)}–${formatRateUsd(each.max).replace('$', '')}/img`
+    }
   }
 }
 

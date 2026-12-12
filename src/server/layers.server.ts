@@ -45,6 +45,10 @@ const startSchema = z.object({
   prompt: z.string().max(1000).optional(),
   maxLayers: z.number().int().min(1).max(MAX_LAYERS),
   textRecognition: z.boolean().optional(),
+  /** a LAYERIZE_MODELS id; unset → Seedream 5.5 Layerize */
+  model: z.string().max(100).optional(),
+  /** Nano Banana 3: resolution tier */
+  resolution: z.enum(['1K', '2K', '4K', '8K']).optional(),
   /** measured by the client, to pick the price tier (unknown → 2K rate) */
   sourceWidth: z.number().int().positive().optional(),
   sourceHeight: z.number().int().positive().optional(),
@@ -76,6 +80,8 @@ export const startLayerizeFn = createServerFn({ method: 'POST' })
       textRecognition: data.textRecognition,
       sourceWidth: data.sourceWidth,
       sourceHeight: data.sourceHeight,
+      model: data.model,
+      resolution: data.resolution,
     })
     return { jobId }
   })

@@ -89,3 +89,23 @@ describe('layer geometry', () => {
     expect(layerSetOf(null)).toBeNull()
   })
 })
+
+describe('Nano Banana 3 layer decomposition pricing', () => {
+  const id = 'google/nano-banana-3/layer-decomposition'
+
+  it('bills exactly the layers asked for plus the background', () => {
+    const c = layerizeCeiling({ maxLayers: 3, modelId: id, resolution: '1K' })!
+    // 4 outputs at the published 1K price, no input fee
+    expect(c.min).toBeCloseTo(4 * 0.04129, 3)
+    expect(c.max).toBeCloseTo(c.min, 6)
+  })
+
+  it('quotes its 2K default as a range', () => {
+    const c = layerizeCeiling({ maxLayers: 3, modelId: id })!
+    expect(c.max).toBeGreaterThan(c.min)
+  })
+
+  it('keeps Seedream as the default engine', () => {
+    expect(layerizeCost({ outputs: 3 })?.min).toBeCloseTo(0.1335)
+  })
+})

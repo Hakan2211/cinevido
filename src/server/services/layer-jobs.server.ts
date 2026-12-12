@@ -11,12 +11,26 @@ import { prisma } from '../../db.server'
 import { getUserFalApiKey } from '../byok.server'
 import { uploadFromUrl } from './bunny.server'
 import { getUserStorageConfig } from '../storage-config.server'
-import { getLayerizeStatus, submitLayerize } from './layerize.server'
-import { DEFAULT_MODELS, LAYERIZE_MODELS } from './types'
-import { layerizeCeiling, layerizeCost } from '../../lib/layers'
+import {
+  getLayerizeStatus,
+  layerizeModelId,
+  submitLayerize,
+} from './layerize.server'
+import { reportedCostUsd } from './fal.server'
+import { LAYERIZE_MODELS } from './types'
+import {
+  clampLayerCount,
+  layerizeCeiling,
+  layerizeCost,
+  layerizeModel,
+} from '../../lib/layers'
 import { toUsd } from '../../lib/job-cost'
 import type { Box, Layer, LayerSet } from '../../lib/layers'
-import type { FalLayer, FalLayerizeResult } from './layerize.server'
+import type {
+  FalLayer,
+  FalLayerImage,
+  FalLayerizeResult,
+} from './layerize.server'
 
 export const MAX_LAYERS = LAYERIZE_MODELS[0].maxOutputs - 1
 // Mock storage hands back URLs that don't load; keep images viewable instead
@@ -44,6 +58,10 @@ export interface StartLayerizeArgs {
   sourceHeight?: number
   /** the Studio's poller only follows `processing` jobs */
   status?: 'pending' | 'processing'
+  /** a LAYERIZE_MODELS id; unset → Seedream 5.5 Layerize */
+  model?: string
+  /** Nano Banana 3: resolution tier */
+  resolution?: string
 }
 
 /** fal's input limits, checked before anything is billed */
@@ -63,11 +81,18 @@ export function checkLayerizeSource(w?: number, h?: number) {
 export async function startLayerizeJob(args: StartLayerizeArgs) {
   const w = args.sourceWidth
   const h = args.sourceHeight
-  checkLayerizeSource(w, h)
+  const modelId = layerizeModelId(args.model)
+  const model = layerizeModel(modelId)
+  // fal's size limits are Seedream's; Nano Banana 3 publishes none
+  if (!model.exactCount) checkLayerizeSource(w, h)
   const maxLayers = Math.min(
     MAX_LAYERS,
-    Math.max(1, Math.round(args.maxLayers)),
+    clampLayerCount(modelId, args.maxLayers),
   )
+  const resolution =
+    args.resolution && model.resolutions?.includes(args.resolution)
+      ? args.resolution
+      : undefined
 
   const apiKey = await getUserFalApiKey(args.userId)
   const job = await submitLayerize(
@@ -75,12 +100,22 @@ export async function startLayerizeJob(args: StartLayerizeArgs) {
       imageUrl: args.imageUrl,
       prompt: args.prompt,
       maxLayers,
-      textRecognition: args.textRecognition,
+      textRecognition: model.supportsTextRecognition
+        ? args.textRecognition
+        : undefined,
+      model: modelId,
+      resolution,
     },
     apiKey,
   )
 
-  const ceiling = layerizeCeiling({ maxLayers, width: w, height: h })
+  const ceiling = layerizeCeiling({
+    maxLayers,
+    width: w,
+    height: h,
+    modelId,
+    resolution,
+  })
   const dbJob = await prisma.generationJob.create({
     data: {
       userId: args.userId,
@@ -88,8 +123,9 @@ export async function startLayerizeJob(args: StartLayerizeArgs) {
       type: 'layerize',
       status: args.status ?? 'pending',
       provider: 'fal',
-      model: DEFAULT_MODELS.layerize,
+      model: modelId,
       input: JSON.stringify({
+        resolution,
         imageUrl: args.imageUrl,
         sourceAssetId: args.sourceAssetId,
         prompt: args.prompt,
@@ -110,11 +146,35 @@ export async function startLayerizeJob(args: StartLayerizeArgs) {
   return { jobId: dbJob.id, ceilingUsd: ceiling?.max ?? null, maxLayers }
 }
 
-/** fal's layers (or, failing that, its flat image list) as our Layer type */
+function isFalLayer(l: FalLayer | FalLayerImage): l is FalLayer {
+  return 'image' in l && typeof l.image === 'object'
+}
+
+/**
+ * fal's layers (or, failing that, its flat image list) as our Layer type.
+ * Nano Banana 3 returns plain full-canvas images in z order: each foreground
+ * layer's box is the whole canvas.
+ */
 function toLayers(result: FalLayerizeResult): Array<Layer> {
+  const list = result.layers ?? []
+  if (list.length > 0 && !list.some(isFalLayer)) {
+    const plain = list as Array<FalLayerImage>
+    const W = plain[0]?.width
+    const H = plain[0]?.height
+    return plain
+      .filter((img) => img.url)
+      .map((img, z) => ({
+        url: img.url,
+        z,
+        box: z > 0 && W && H ? ([0, 0, W, H] as Box) : undefined,
+        name: z === 0 ? 'Background' : `Layer ${z}`,
+        width: img.width,
+        height: img.height,
+      }))
+  }
   const raw: Array<FalLayer> =
-    result.layers && result.layers.length > 0
-      ? result.layers
+    list.length > 0
+      ? list.filter(isFalLayer)
       : (result.images ?? []).map((image, i) => ({ image, z_index: i }))
   return raw
     .filter((l) => l.image?.url)
@@ -217,7 +277,10 @@ export async function advanceLayerizeJob(
       sourceAssetId?: string
       sourceWidth?: number
       sourceHeight?: number
+      resolution?: string
     }>(job.input, {})
+    // Nano Banana 3 reports what the run really cost
+    const actualCost = reportedCostUsd(fal.result)
     const fresh = toLayers(fal.result)
     const base = fresh.find((l) => l.z === 0) ?? fresh[0]
     if (!base) throw new Error('Layerize returned no images')
@@ -269,11 +332,22 @@ export async function advanceLayerizeJob(
           height,
           sourceAssetId: input.sourceAssetId,
           layerSet: set,
+          resolution: input.resolution,
+          costUsd: actualCost ?? undefined,
         }),
       },
     })
 
-    const cost = layerizeCost({ outputs: layers.length, width, height })
+    const cost =
+      actualCost !== null
+        ? { min: actualCost, max: actualCost }
+        : layerizeCost({
+            outputs: layers.length,
+            width,
+            height,
+            modelId: job.model,
+            resolution: input.resolution,
+          })
     await prisma.generationJob.update({
       where: { id: job.id },
       data: {
